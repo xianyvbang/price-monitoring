@@ -2068,3 +2068,38 @@ async def test_dispatch_removes_cached_account_when_only_excluded_group_remains(
     assert [group["id"] for group in cache["groups"]] == [9]
     assert client.probes == []
     assert client.updates == []
+
+
+@pytest.mark.asyncio
+async def test_deleted_group_permanently_pauses_auto_dispatch(tmp_path):
+    db = make_db(tmp_path)
+    accounts = [
+        {"id": 1, "name": "deleted-only", "status": "active", "schedulable": True, "group_ids": [10]},
+        {"id": 2, "name": "alive", "status": "active", "schedulable": True, "group_ids": [20]},
+        {"id": 3, "name": "multi", "status": "active", "schedulable": True, "group_ids": [10, 20]},
+    ]
+    prepare_cache(
+        db,
+        accounts,
+        [{"id": 10, "name": "gone"}, {"id": 20, "name": "alive"}],
+    )
+    client = PolicyClient(accounts, [{"id": 20, "name": "alive"}])
+    scheduler = PlatformDispatchPolicyScheduler(db, lambda: client)
+
+    summary = await scheduler.run_once()
+
+    paused = db.active_platform_dispatch_auto_dispatch_pause_ids("https://sub.example")
+    assert paused == {1, 3}
+    state = db.get_platform_dispatch_account_state("https://sub.example", 1)
+    assert state["auto_dispatch_paused"] == 1
+    assert state["auto_dispatch_pause_until"] is None
+    assert "分组 gone 已被删除" in state["decision_reason"]
+    assert "永久暂停自动调度 deleted-only" in summary["scheduling_action"]
+    actions = db.list_platform_dispatch_actions()["items"]
+    assert [item["account_id"] for item in actions if item["action"] == "pause_auto_dispatch"] == [3, 1]
+    assert client.updates == []
+
+    await scheduler.run_once()
+    actions = db.list_platform_dispatch_actions()["items"]
+    assert len([item for item in actions if item["action"] == "pause_auto_dispatch"]) == 2
+

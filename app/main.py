@@ -60,6 +60,7 @@ from app.services.platform_dispatch_policy import (
     DEFAULT_ACCOUNT_PRIORITY,
     POLICY_DEFAULTS,
     PlatformDispatchPolicyScheduler,
+    pause_accounts_in_deleted_groups,
     public_platform_dispatch_cost_profile,
     resolve_platform_dispatch_cost_profiles,
     validate_policy_config,
@@ -3594,6 +3595,20 @@ async def _run_platform_dispatch_account_sync_locked(
         db.refresh_platform_dispatch_excluded_group_metadata(admin_client.site_url, groups)
         excluded_groups = db.list_platform_dispatch_excluded_groups(admin_client.site_url)
         excluded_group_ids = {int(group["id"]) for group in excluded_groups}
+        previous_cache = (
+            old_cache
+            if old_cache and old_cache.get("source_site_url") == admin_client.site_url
+            else None
+        )
+        deleted_pause_actions = pause_accounts_in_deleted_groups(
+            db,
+            admin_client.site_url,
+            (previous_cache or {}).get("groups") or [],
+            groups,
+            (previous_cache or {}).get("accounts") or [],
+            platform="" if target_group_id is not None else str(refresh_filter["platform"] or ""),
+            excluded_group_ids=excluded_group_ids,
+        )
         retained_groups: list[dict[str, Any]] = []
         retained_group_ids: set[int] = set()
         for group in groups:
@@ -3746,6 +3761,11 @@ async def _run_platform_dispatch_account_sync_locked(
             activities_refreshed_at=activities_refreshed_at,
         )
         finished_at = utc_now()
+        pause_suffix = (
+            f"，分组删除暂停自动调度 {len(deleted_pause_actions)} 个账号"
+            if deleted_pause_actions
+            else ""
+        )
         db.update_platform_dispatch_job(
             job_id,
             status="succeeded",
@@ -3756,7 +3776,7 @@ async def _run_platform_dispatch_account_sync_locked(
             message=(
                 f"账号同步完成：拉取 {processed} 个，新增 {added_count} 个，"
                 f"跳过 {existing_count} 个，补充分组归属 {membership_count} 个，"
-                f"共缓存 {len(public_accounts)} 个账号"
+                f"共缓存 {len(public_accounts)} 个账号{pause_suffix}"
             ),
             error="",
             finished_at=finished_at,
@@ -3765,7 +3785,8 @@ async def _run_platform_dispatch_account_sync_locked(
             "info",
             "platform-dispatch",
             f"手动同步 Sub2API 平台调度缓存：拉取 {processed} 个，新增 {added_count} 个，"
-            f"跳过 {existing_count} 个，补充分组归属 {membership_count} 个，共缓存 {len(public_accounts)} 个账号",
+            f"跳过 {existing_count} 个，补充分组归属 {membership_count} 个，共缓存 {len(public_accounts)} 个账号"
+            f"{pause_suffix}",
         )
     except asyncio.CancelledError:
         _fail_platform_dispatch_job(job_id, "任务因服务停止中断")

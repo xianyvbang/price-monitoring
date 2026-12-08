@@ -1087,6 +1087,26 @@ class PlatformDispatchPolicyScheduler:
     ) -> dict[str, Any]:
         site_url = client.site_url
         excluded_ids = {int(value) for value in config["excluded_account_ids"]}
+        refresh_filter = cache.get("refresh_filter") or {}
+        platform = str(refresh_filter.get("platform") or "")
+        account_type = "apikey"
+        remote_accounts, groups = await asyncio.gather(
+            client.list_accounts(platform=platform or None, account_type=account_type),
+            client.list_groups(platform=platform or None),
+        )
+        excluded_group_ids = {
+            int(group["id"])
+            for group in self.db.list_platform_dispatch_excluded_groups(site_url)
+        }
+        deleted_pause_actions = pause_accounts_in_deleted_groups(
+            self.db,
+            site_url,
+            cache.get("groups") or [],
+            groups,
+            cache.get("accounts") or [],
+            platform=platform,
+            excluded_group_ids=excluded_group_ids,
+        )
         paused_ids = self.db.active_platform_dispatch_auto_dispatch_pause_ids(site_url)
         cached_managed_ids = {
             int(account["id"])
@@ -1096,9 +1116,6 @@ class PlatformDispatchPolicyScheduler:
             and int(account["id"]) not in excluded_ids
             and int(account["id"]) not in paused_ids
         }
-        refresh_filter = cache.get("refresh_filter") or {}
-        platform = str(refresh_filter.get("platform") or "")
-        account_type = "apikey"
         if progress:
             cached_candidates = [
                 account
@@ -1116,14 +1133,6 @@ class PlatformDispatchPolicyScheduler:
                     )
                 ),
             )
-        remote_accounts, groups = await asyncio.gather(
-            client.list_accounts(platform=platform or None, account_type=account_type),
-            client.list_groups(platform=platform or None),
-        )
-        excluded_group_ids = {
-            int(group["id"])
-            for group in self.db.list_platform_dispatch_excluded_groups(site_url)
-        }
         all_groups = [
             group
             for group in groups
@@ -1318,6 +1327,11 @@ class PlatformDispatchPolicyScheduler:
                     cost_profiles,
                     config,
                 )
+
+        if deleted_pause_actions:
+            scheduling_action = "；".join(
+                [*deleted_pause_actions, *([scheduling_action] if scheduling_action else [])]
+            )
 
         total_current = sum(_optional_int(item.get("current_in_use")) or 0 for item in concurrency_by_id.values())
         total_capacity = sum(max(0, _optional_int(account.get("concurrency")) or 0) for account in accounts.values())
@@ -2176,6 +2190,81 @@ def _filter_auto_dispatch_accounts(
             public_dispatch_account(account, []).get("group_ids") or []
         )
     return filtered
+
+
+def pause_accounts_in_deleted_groups(
+    db: Database,
+    site_url: str,
+    cached_groups: list[Any],
+    remote_groups: list[Any],
+    accounts: list[Any],
+    *,
+    platform: str = "",
+    excluded_group_ids: set[int] | None = None,
+) -> list[str]:
+    """将所属分组已被上游删除的账号永久暂停自动调度。"""
+    scope = str(platform or "").strip().casefold()
+    remote_group_ids = {
+        int(group["id"])
+        for group in remote_groups
+        if isinstance(group, dict) and _optional_int(group.get("id"))
+    }
+    excluded = {
+        int(group_id)
+        for group_id in excluded_group_ids or ()
+        if _optional_int(group_id)
+    }
+    cached_names: dict[int, str] = {}
+    cached_group_ids: set[int] = set()
+    for group in cached_groups:
+        if not isinstance(group, dict):
+            continue
+        group_id = _optional_int(group.get("id"))
+        if not group_id or group_id in cached_names:
+            continue
+        group_platform = str(group.get("platform") or "").strip().casefold()
+        if scope and group_platform and group_platform != scope:
+            continue
+        cached_group_ids.add(group_id)
+        cached_names[group_id] = str(group.get("name") or f"分组 {group_id}")
+    deleted_group_ids = cached_group_ids - remote_group_ids - excluded
+    if not deleted_group_ids:
+        return []
+    active_paused_ids = db.active_platform_dispatch_auto_dispatch_pause_ids(site_url)
+    actions: list[str] = []
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        account_id = _optional_int(account.get("id"))
+        if not account_id or account_id in active_paused_ids:
+            continue
+        deleted = sorted(set(_account_group_ids(account)) & deleted_group_ids)
+        if not deleted:
+            continue
+        names = "、".join(cached_names.get(group_id) or f"分组 {group_id}" for group_id in deleted)
+        reason = f"分组 {names} 已被删除，自动调度永久暂停"
+        name = str(account.get("name") or account_id)
+        db.set_platform_dispatch_account_auto_dispatch_pause(site_url, account_id, True)
+        db.upsert_platform_dispatch_account_state(
+            site_url,
+            account_id,
+            decision_reason=reason,
+            last_action_at=utc_now(),
+        )
+        db.add_platform_dispatch_action(
+            site_url,
+            account_id=account_id,
+            account_name=name,
+            action="pause_auto_dispatch",
+            field="auto_dispatch_paused",
+            old_value=False,
+            new_value=True,
+            reason=reason,
+        )
+        db.add_log("info", "platform-dispatch-policy", f"Sub2API 调度账号 {name}: {reason}")
+        active_paused_ids.add(account_id)
+        actions.append(f"永久暂停自动调度 {name}: {reason}")
+    return actions
 
 
 def _keyed_account_map(value: Any) -> dict[int, dict[str, Any]]:
