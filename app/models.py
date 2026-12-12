@@ -1107,6 +1107,8 @@ class Database:
                     groups.name AS group_name,
                     groups.effective_rate_multiplier,
                     groups.last_checked_at AS group_last_checked_at,
+                    groups.last_group_query_status AS group_query_status,
+                    accounts.last_group_query_status AS balance_group_query_status,
                     accounts.name AS balance_account_name,
                     accounts.platform AS balance_platform,
                     accounts.base_url,

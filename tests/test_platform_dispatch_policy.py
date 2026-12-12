@@ -1838,6 +1838,53 @@ def test_cost_profiles_use_monitor_group_rate_recharge_ratio_and_expire(tmp_path
     assert stale["price_unsafe"] is False
 
 
+def test_cost_profiles_skip_price_protection_when_group_query_failed(tmp_path):
+    db = make_db(tmp_path)
+    balance_account_id = db.upsert_account(
+        {
+            "platform": "sub2Api",
+            "name": "balance-source",
+            "base_url": "https://balance.example",
+            "api_key": "sk-test",
+        }
+    )
+    db.replace_account_monitor_groups(
+        balance_account_id,
+        [{"group_id": "pro", "plan_name": "Pro", "effective_rate_multiplier": 2}],
+    )
+    monitor_group_id = int(db.list_monitor_groups(balance_account_id)[0]["id"])
+    now = datetime(2026, 7, 26, 8, tzinfo=timezone.utc)
+    db.update_monitor_group_snapshot(
+        monitor_group_id,
+        {"group_id": "pro", "plan_name": "Pro", "effective_rate_multiplier": 2},
+        now.isoformat(),
+    )
+    db.save_platform_dispatch_cost_binding("https://sub.example", 11, monitor_group_id)
+    accounts = {11: {"id": 11, "group_ids": [8]}}
+
+    unsafe = resolve_platform_dispatch_cost_profiles(
+        db, "https://sub.example", accounts, {8: 0.5}, 10, now=now
+    )[11]
+    assert unsafe["price_protection_status"] == "unsafe"
+    assert unsafe["price_unsafe"] is True
+
+    db.update_account_group_query_status(balance_account_id, False)
+    failed = resolve_platform_dispatch_cost_profiles(
+        db, "https://sub.example", accounts, {8: 0.5}, 10, now=now
+    )[11]
+    assert failed["price_protection_status"] == "rate_expired"
+    assert failed["price_unsafe"] is False
+    assert failed["cost_available"] is False
+
+    db.update_account_group_query_status(balance_account_id, True)
+    db.update_monitor_group_query_status(balance_account_id, "deleted", monitor_group_id=monitor_group_id)
+    deleted = resolve_platform_dispatch_cost_profiles(
+        db, "https://sub.example", accounts, {8: 0.5}, 10, now=now
+    )[11]
+    assert deleted["price_protection_status"] == "rate_expired"
+    assert deleted["price_unsafe"] is False
+
+
 def test_cost_bindings_are_site_isolated_and_cascade_with_monitor_group(tmp_path):
     db = make_db(tmp_path)
     balance_account_id = db.upsert_account(

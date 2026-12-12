@@ -514,7 +514,14 @@ def resolve_platform_dispatch_cost_profiles(
         minimum_safe = cost_rate * (1 + margin / 100) if cost_rate is not None else None
         checked_time = _parse_datetime(checked_at)
         created_time = _parse_datetime(binding.get("created_at"))
-        expired = checked_time is not None and checked_time < now - timedelta(seconds=stale_seconds)
+        # 余额账号最近一次查组失败，或绑定分组在上游已不存在时，倍率不再可信，直接视为过期
+        query_failed = (
+            str(binding.get("balance_group_query_status") or "").strip().lower() == "invalid"
+            or str(binding.get("group_query_status") or "").strip().lower() in {"invalid", "deleted"}
+        )
+        expired = query_failed or (
+            checked_time is not None and checked_time < now - timedelta(seconds=stale_seconds)
+        )
         pending = cost_rate is None and created_time is not None and created_time >= now - timedelta(seconds=stale_seconds)
 
         if (
